@@ -14,6 +14,8 @@ fn main() {
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
         .unwrap_or_default();
+    println!("cargo:rerun-if-env-changed=COREX_SCHEMA_COMMIT");
+    let commit = std::env::var("COREX_SCHEMA_COMMIT").unwrap_or(commit);
     println!("cargo:rustc-env=RMK_COMMIT={commit}");
 
     let mut features: Vec<String> = std::env::vars()

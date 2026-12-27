@@ -24,7 +24,10 @@ pub(crate) fn build_host_usb<D: Driver<'static>>(
 
 impl super::HostSession for VialService<'_> {
     async fn serve<R: Read, W: Write>(&self, rx: &mut R, tx: &mut W) {
-        self.run_session(rx, tx).await
+        #[cfg(feature = "corex_usb_pairing")]
+        self.run_usb_session(rx, tx).await;
+        #[cfg(not(feature = "corex_usb_pairing"))]
+        self.run_session(rx, tx).await;
     }
 }
 

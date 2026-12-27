@@ -183,6 +183,12 @@ where
 
     /// Update bonding information in the stack according to the current active profile
     pub(crate) fn update_stack_bonds(&self) {
+        super::host_switch::set_bonded(
+            self.bonded_devices
+                .iter()
+                .filter(|b| !b.removed && b.slot_num < 7)
+                .fold(0, |mask, b| mask | 1 << b.slot_num),
+        );
         // Drain one at a time rather than collecting: the stack holds bonds this
         // manager has no slot for — a fresh pairing lands there before we prune —
         // and a `heapless::Vec` collect panics on the overflow.

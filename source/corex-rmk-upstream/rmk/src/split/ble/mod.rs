@@ -20,6 +20,8 @@ use super::driver::SplitDriverError;
 
 static PAIRING_REQUEST: Signal<crate::RawMutex, ()> = Signal::new();
 static PAIRING_REQUEST_PENDING: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "corex_usb_pairing")]
+static PAIRING_RETAIN_PEERS: AtomicBool = AtomicBool::new(false);
 static PAIRING_OPEN: AtomicBool = AtomicBool::new(false);
 static PAIRING_STATE: AtomicU8 = AtomicU8::new(0);
 static PAIRING_DEADLINE: Mutex<crate::RawMutex, Cell<Option<Instant>>> =
@@ -40,10 +42,53 @@ pub enum PairingState {
 
 /// Forget this half's saved split peer and open a 60-second pairing window.
 /// Duplicate requests from a physical gesture and its User7 alias are coalesced.
+/// Peripherals a pairing window waits for before it reports success (bit n =
+/// peripheral id n). A board that fills fewer slots than its split layout
+/// clears the unused bits at boot. Runtime only: no storage format change.
+static EXPECTED_PERIPHERALS: AtomicU8 = AtomicU8::new(u8::MAX);
+
+pub fn set_expected_peripherals(mask: u8) {
+    EXPECTED_PERIPHERALS.store(mask, Ordering::Release);
+}
+
+pub(crate) fn peripheral_expected(id: usize) -> bool {
+    id >= 8 || EXPECTED_PERIPHERALS.load(Ordering::Acquire) & (1 << id) != 0
+}
+
 pub fn request_pairing() {
     if !pairing_window_open() && !PAIRING_REQUEST_PENDING.swap(true, Ordering::AcqRel) {
+        #[cfg(feature = "corex_usb_pairing")]
+        PAIRING_RETAIN_PEERS.store(false, Ordering::Release);
         PAIRING_REQUEST.signal(());
     }
+}
+
+#[cfg(feature = "corex_usb_pairing")]
+pub(crate) static PAIRING_CLEAR_MASK: AtomicU8 = AtomicU8::new(0);
+
+/// Open the window keeping saved peers, except the slots in `mask`, which are
+/// cleared first (bit n = peripheral id n).
+#[cfg(feature = "corex_usb_pairing")]
+pub(crate) fn request_add_pairing_clearing(mask: u8) {
+    if !pairing_window_open() && !PAIRING_REQUEST_PENDING.swap(true, Ordering::AcqRel) {
+        PAIRING_CLEAR_MASK.store(mask, Ordering::Release);
+        PAIRING_RETAIN_PEERS.store(true, Ordering::Release);
+        PAIRING_REQUEST.signal(());
+    }
+}
+
+#[cfg(feature = "corex_usb_pairing")]
+pub(crate) fn request_add_pairing() {
+    if !pairing_window_open() && !PAIRING_REQUEST_PENDING.swap(true, Ordering::AcqRel) {
+        PAIRING_CLEAR_MASK.store(0, Ordering::Release);
+        PAIRING_RETAIN_PEERS.store(true, Ordering::Release);
+        PAIRING_REQUEST.signal(());
+    }
+}
+
+#[cfg(feature = "corex_usb_pairing")]
+fn retain_existing_peers() -> bool {
+    PAIRING_RETAIN_PEERS.swap(false, Ordering::AcqRel)
 }
 
 /// Current split pairing state, also published as `SplitPairingEvent`.

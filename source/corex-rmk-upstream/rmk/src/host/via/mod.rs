@@ -19,6 +19,8 @@ mod lock;
 #[cfg(all(test, feature = "host_lock"))]
 mod security_tests;
 mod vial;
+#[cfg(feature = "corex_usb_pairing")]
+mod usb_pairing;
 
 // Match Vial's bootloader-key firewall, also covering RMK's reboot and storage
 // erase keys. Apply to every host keycode write path, including dynamic entries.
@@ -368,10 +370,26 @@ impl VialService<'_> {
     /// response, processed in place). Returns on any read/write error;
     /// transport-specific reconnect lives in the caller.
     pub async fn run_session<R: Read, T: Write>(&self, rx: &mut R, tx: &mut T) {
+        self.run_session_inner(rx, tx, false).await;
+    }
+
+    #[cfg(feature = "corex_usb_pairing")]
+    pub(crate) async fn run_usb_session<R: Read, T: Write>(&self, rx: &mut R, tx: &mut T) {
+        self.run_session_inner(rx, tx, true).await;
+    }
+
+    async fn run_session_inner<R: Read, T: Write>(&self, rx: &mut R, tx: &mut T, #[allow(unused_variables)] usb_pairing_enabled: bool) {
         let mut buf = [0u8; 32];
         loop {
             if rx.read_exact(&mut buf).await.is_err() {
                 return;
+            }
+            #[cfg(feature = "corex_usb_pairing")]
+            if usb_pairing_enabled && let Some(reply) = usb_pairing::handle(&buf) {
+                if tx.write_all(&reply).await.is_err() {
+                    return;
+                }
+                continue;
             }
             let mut report = ViaReport {
                 input_data: buf,

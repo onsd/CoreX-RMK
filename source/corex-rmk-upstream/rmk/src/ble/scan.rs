@@ -39,11 +39,30 @@ pub(crate) async fn start_scan<'a, C: Controller + ControllerCmdSync<LeSetScanPa
         filter_accept_list,
         ..scan_config(window)
     };
+    #[cfg(feature = "corex_usb_pairing")]
+    let mut failures: u32 = 0;
     loop {
         let mut central = stack.central();
         match Scanner::new(&mut central).scan(&config).await {
-            Ok(session) => return session,
-            Err(_) => Timer::after_millis(500).await,
+            Ok(session) => {
+                #[cfg(feature = "corex_usb_pairing")]
+                if failures > 0 {
+                    info!("DIAG scan started after {} failures", failures);
+                }
+                return session;
+            }
+            Err(_e) => {
+                #[cfg(feature = "corex_usb_pairing")]
+                {
+                    failures += 1;
+                    if failures == 1 || failures % 20 == 0 {
+                        #[cfg(feature = "defmt")]
+                        let _e = defmt::Debug2Format(&_e);
+                        warn!("DIAG scan start failed (#{}): {:?}", failures, _e);
+                    }
+                }
+                Timer::after_millis(500).await
+            }
         }
     }
 }

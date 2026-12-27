@@ -50,6 +50,7 @@ pub(crate) mod led;
 #[cfg(feature = "_nrf_ble")]
 pub(crate) mod nrf;
 pub mod passkey;
+pub mod host_switch;
 pub(crate) mod profile;
 pub(crate) mod report_writer;
 #[cfg(any(feature = "split", feature = "dongle"))]
@@ -168,6 +169,13 @@ where
     }
 }
 
+/// The BLE address this device uses (the split central address the left saves).
+#[cfg(feature = "corex_dongle_central")]
+pub(crate) static LOCAL_ADDRESS: embassy_sync::blocking_mutex::Mutex<
+    crate::RawMutex,
+    core::cell::Cell<Option<[u8; 6]>>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(None));
+
 #[cfg(feature = "split")]
 impl<
     'a,
@@ -193,6 +201,8 @@ impl<
         let stack = trouble_host::new(controller, &mut resources)
             .set_random_address(Address::random(self.address))
             .build();
+        #[cfg(feature = "corex_dongle_central")]
+        LOCAL_ADDRESS.lock(|address| address.set(Some(self.address)));
 
         // The connect peripherals task hands each established connection to its
         // session task, and a session task reports back when its session ends.
@@ -286,6 +296,15 @@ async fn run_ble_keyboard<
         // Deadline at which the current advertising session stops; `None` until
         // the first advertise below sets it.
         let mut adv_deadline: Option<Instant> = None;
+        // The dongle central is reached over USB only; advertising to hosts
+        // would also expose the address shared with the right's direct mode.
+        #[cfg(feature = "corex_dongle_central")]
+        {
+            let _ = (&mut adv_deadline, &mut peripheral, &profile_manager, server, config, product_name);
+            info!("Dongle central: host BLE advertising disabled");
+            set_ble_state(BleState::Inactive);
+            core::future::pending::<()>().await;
+        }
         loop {
             // On the dongle slot, advertise directed to the bonded dongle or
             // as a seeking broadcast; on the normal profiles, plain HID.
@@ -365,7 +384,15 @@ async fn run_ble_keyboard<
                     warn!("Advertising timeout, sleep and wait for any key");
                     set_ble_state(BleState::Inactive);
 
-                    request_sleep();
+                    #[cfg(all(feature = "split", feature = "corex_usb_pairing"))]
+                    let split_pairing = crate::split::ble::pairing_window_open();
+                    #[cfg(not(all(feature = "split", feature = "corex_usb_pairing")))]
+                    let split_pairing = false;
+                    if split_pairing {
+                        info!("DIAG split pairing window open; not sleeping on host advertising timeout");
+                    } else {
+                        request_sleep();
+                    }
 
                     // Wake on key or pointing activity after the advertising
                     // timeout. Subscribed here, not up front: a permanently

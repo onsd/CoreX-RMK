@@ -125,6 +125,8 @@ dfu_lock = ["host_lock", "rmk-types/dfu_lock"]
 
 ## Enable lock feature, physical key presses are required to unlock the keyboard.
 host_lock = []
+corex_usb_pairing = ["vial", "split", "_ble"]
+corex_dongle_central = ["corex_usb_pairing"]
 
 ## **Experimental.** Enable Rynk protocol support (RMK-native protocol, mutually exclusive with
 ## vial).

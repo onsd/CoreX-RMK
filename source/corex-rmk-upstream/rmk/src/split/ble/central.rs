@@ -133,6 +133,8 @@ async fn scan_and_connect_lifecycle<'a, C: Controller + ControllerCmdSync<LeSetS
     let mut pairing = super::PairingWindow::new();
     let mut reset_requested = false;
     let mut central = stack.central();
+    #[cfg(feature = "corex_usb_pairing")]
+    let mut discover_turn = true;
     wait_for_stack_started().await;
     loop {
         while let Ok(id) = ended.try_receive() {
@@ -147,7 +149,20 @@ async fn scan_and_connect_lifecycle<'a, C: Controller + ControllerCmdSync<LeSetS
         if reset_requested {
             reset_requested = false;
             PERIPHERAL_FOUND.reset();
-            if clear_saved_peers(&mut peripheral_slots).await {
+            #[cfg(feature = "corex_usb_pairing")]
+            let retain = super::retain_existing_peers();
+            #[cfg(not(feature = "corex_usb_pairing"))]
+            let retain = false;
+            #[cfg(feature = "corex_usb_pairing")]
+            let opened = if retain {
+                let mask = super::PAIRING_CLEAR_MASK.swap(0, Ordering::AcqRel);
+                mask == 0 || clear_selected_peers(&mut peripheral_slots, mask).await
+            } else {
+                clear_saved_peers(&mut peripheral_slots).await
+            };
+            #[cfg(not(feature = "corex_usb_pairing"))]
+            let opened = retain || clear_saved_peers(&mut peripheral_slots).await;
+            if opened {
                 report_activity();
                 pairing.open();
             } else {
@@ -155,6 +170,8 @@ async fn scan_and_connect_lifecycle<'a, C: Controller + ControllerCmdSync<LeSetS
             }
         }
         let pairing_remaining = pairing.remaining();
+        #[cfg(feature = "corex_dongle_central")]
+        follow::enforce(&peripheral_slots, pairing_remaining.is_some());
         if pairing_remaining.is_none() {
             for slot in &mut peripheral_slots {
                 if matches!(slot, SlotState::Candidate(_)) {
@@ -165,11 +182,31 @@ async fn scan_and_connect_lifecycle<'a, C: Controller + ControllerCmdSync<LeSetS
         let mut pending: heapless::Vec<(usize, [u8; 6]), { crate::SPLIT_PERIPHERALS_NUM }> =
             heapless::Vec::new();
         for (id, slot) in peripheral_slots.iter().enumerate() {
+            #[cfg(feature = "corex_dongle_central")]
+            if id == follow::LEFT && !follow::left_allowed(&peripheral_slots, pairing_remaining.is_some()) {
+                continue;
+            }
             if let SlotState::Disconnected(addr) | SlotState::Candidate(addr) = slot {
                 let _ = pending.push((id, *addr));
             }
         }
-        if !pending.is_empty() {
+        #[cfg(feature = "corex_usb_pairing")]
+        let discovery_due = pairing_remaining.is_some()
+            && !crate::state::current_sleep_state()
+            && peripheral_slots.iter().any(|s| matches!(s, SlotState::NoAddr))
+            && !peripheral_slots.iter().any(|s| matches!(s, SlotState::Candidate(_)));
+        #[cfg(not(feature = "corex_usb_pairing"))]
+        let discovery_due = false;
+        #[cfg(feature = "corex_usb_pairing")]
+        let skip_connect = discovery_due && discover_turn;
+        #[cfg(not(feature = "corex_usb_pairing"))]
+        let skip_connect = false;
+        if !pending.is_empty() && !skip_connect {
+            #[cfg(feature = "corex_usb_pairing")]
+            {
+                discover_turn = true;
+                diag::note(&peripheral_slots, 1, pairing_remaining.is_some());
+            }
             let targets: heapless::Vec<Address, { crate::SPLIT_PERIPHERALS_NUM }> = pending
                 .iter()
                 .map(|(_, addr)| Address::random(*addr))
@@ -189,6 +226,8 @@ async fn scan_and_connect_lifecycle<'a, C: Controller + ControllerCmdSync<LeSetS
             let timeout = pairing_remaining
                 .map(|remaining| remaining.min(timeout))
                 .unwrap_or(timeout);
+            // Leave room for discovery of an empty slot in the same window.
+            let timeout = if discovery_due { timeout.min(Duration::from_secs(5)) } else { timeout };
             let result = select(
                 super::PAIRING_REQUEST.wait(),
                 with_timeout(timeout, central.connect(&config)),
@@ -205,8 +244,14 @@ async fn scan_and_connect_lifecycle<'a, C: Controller + ControllerCmdSync<LeSetS
                         .iter()
                         .find(|(_, addr)| Address::random(*addr) == peer)
                     {
+                        let is_candidate = matches!(peripheral_slots[id], SlotState::Candidate(_));
+                        // A saved peer can reconnect while another slot is pairing.
+                        // Only a new candidate is subject to the registration deadline.
+                        #[cfg(feature = "corex_usb_pairing")]
+                        let registration_deadline = if is_candidate { super::pairing_deadline() } else { None };
+                        #[cfg(not(feature = "corex_usb_pairing"))]
                         let registration_deadline = super::pairing_deadline();
-                        if matches!(peripheral_slots[id], SlotState::Candidate(_)) {
+                        if is_candidate {
                             if super::save_pairing_peer(PeerAddress::new(id as u8, true, addr))
                                 .await
                                 .is_err()
@@ -250,6 +295,8 @@ async fn scan_and_connect_lifecycle<'a, C: Controller + ControllerCmdSync<LeSetS
             .iter()
             .all(|s| matches!(s, SlotState::Connected(_)))
         {
+            #[cfg(feature = "corex_usb_pairing")]
+            diag::note(&peripheral_slots, 2, pairing_remaining.is_some());
             if let Either::First(()) =
                 select(super::PAIRING_REQUEST.wait(), ended.ready_to_receive()).await
             {
@@ -261,6 +308,12 @@ async fn scan_and_connect_lifecycle<'a, C: Controller + ControllerCmdSync<LeSetS
                 .iter()
                 .any(|slot| matches!(slot, SlotState::NoAddr))
         {
+            #[cfg(feature = "corex_usb_pairing")]
+            {
+                discover_turn = false;
+                diag::note(&peripheral_slots, 3, true);
+                diag::scan_begin();
+            }
             PERIPHERAL_FOUND.reset();
             let session = match select(
                 super::PAIRING_REQUEST.wait(),
@@ -285,7 +338,12 @@ async fn scan_and_connect_lifecycle<'a, C: Controller + ControllerCmdSync<LeSetS
             let event = select(
                 super::PAIRING_REQUEST.wait(),
                 with_timeout(
-                    remaining.min(Duration::from_secs(30)),
+                    // Saved-but-offline slots get their reconnect turn sooner.
+                    remaining.min(if pending.is_empty() {
+                        Duration::from_secs(30)
+                    } else {
+                        Duration::from_secs(5)
+                    }),
                     select3(
                         PERIPHERAL_FOUND.wait(),
                         ended.ready_to_receive(),
@@ -295,6 +353,8 @@ async fn scan_and_connect_lifecycle<'a, C: Controller + ControllerCmdSync<LeSetS
             )
             .await;
             let _ = with_timeout(Duration::from_secs(1), session.stop()).await;
+            #[cfg(feature = "corex_usb_pairing")]
+            diag::scan_end();
             match event {
                 Either::First(()) => reset_requested = true,
                 Either::Second(Ok(Either3::First((id, addr)))) => {
@@ -311,6 +371,8 @@ async fn scan_and_connect_lifecycle<'a, C: Controller + ControllerCmdSync<LeSetS
         } else {
             // An unpaired half with an expired window stays closed. Explicit
             // reset still works here, and while a previous link is shutting down.
+            #[cfg(feature = "corex_usb_pairing")]
+            diag::note(&peripheral_slots, 4, pairing_remaining.is_some());
             if let Either3::First(()) = select3(
                 super::PAIRING_REQUEST.wait(),
                 ended.ready_to_receive(),
@@ -337,6 +399,33 @@ static SESSION_PAIRING_DEADLINE: [Mutex<crate::RawMutex, Cell<Option<Instant>>>;
 static SESSION_REGISTRATION_FAILED: [AtomicBool; crate::SPLIT_PERIPHERALS_NUM] =
     [const { AtomicBool::new(false) }; crate::SPLIT_PERIPHERALS_NUM];
 
+#[cfg(feature = "corex_dongle_central")]
+pub(crate) mod follow {
+    use super::*;
+
+    pub(crate) const LEFT: usize = 0;
+    pub(crate) const RIGHT: usize = 1;
+
+    /// Ends a session without clearing the peripheral's saved central.
+    pub(super) static DROP_LINK: [Signal<crate::RawMutex, ()>; crate::SPLIT_PERIPHERALS_NUM] =
+        [const { Signal::new() }; crate::SPLIT_PERIPHERALS_NUM];
+
+    /// The left may connect only while the right is connected, while a
+    /// pairing window is open, or when no right is registered.
+    pub(super) fn left_allowed(slots: &[SlotState], pairing_open: bool) -> bool {
+        pairing_open || matches!(slots[RIGHT], SlotState::Connected(_) | SlotState::NoAddr)
+    }
+
+    pub(super) fn enforce(slots: &[SlotState], pairing_open: bool) {
+        if matches!(slots[LEFT], SlotState::Connected(_)) && !left_allowed(slots, pairing_open) {
+            if !DROP_LINK[LEFT].signaled() {
+                warn!("Right is not connected; releasing the left");
+            }
+            DROP_LINK[LEFT].signal(());
+        }
+    }
+}
+
 static SESSION_READY: [AtomicBool; crate::SPLIT_PERIPHERALS_NUM] =
     [const { AtomicBool::new(false) }; crate::SPLIT_PERIPHERALS_NUM];
 
@@ -354,10 +443,34 @@ fn mark_session_ready(id: usize) {
         set_peripheral_connected(id, true);
         if SESSION_READY
             .iter()
-            .all(|ready| ready.load(Ordering::Acquire))
+            .enumerate()
+            .all(|(id, ready)| !super::peripheral_expected(id) || ready.load(Ordering::Acquire))
         {
             super::pairing_succeeded();
         }
+    }
+}
+
+// The global window can expire with one missing device, even after another
+// device has acknowledged input readiness. A ready session must survive that.
+async fn central_pairing_setup_deadline(id: usize, deadline: Option<Instant>) {
+    #[cfg(feature = "corex_usb_pairing")]
+    {
+        if let Some(deadline) = deadline {
+            Timer::at(deadline).await;
+            if !SESSION_READY[id].load(Ordering::Acquire) {
+                if super::pairing_window_open() {
+                    super::finish_pairing(super::PairingState::Timeout);
+                }
+                return;
+            }
+        }
+        core::future::pending::<()>().await;
+    }
+    #[cfg(not(feature = "corex_usb_pairing"))]
+    {
+        let _ = id;
+        super::pairing_setup_deadline(deadline).await;
     }
 }
 
@@ -462,6 +575,109 @@ async fn wait_before_sleep_retry(
     }
 }
 
+#[cfg(feature = "corex_usb_pairing")]
+pub(crate) mod diag {
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+
+    use super::SlotState;
+
+    static ADV_TOTAL: AtomicU32 = AtomicU32::new(0);
+    static ADV_RMK: AtomicU32 = AtomicU32::new(0);
+    static RMK_LOGGED: AtomicBool = AtomicBool::new(false);
+    static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+    /// Per slot: 0 = unknown (older firmware), 1 NoAddr, 2 Disconnected,
+    /// 3 Connected, 4 Candidate, 5 Clearing.
+    pub(crate) static SLOT_KIND: [AtomicU8; crate::SPLIT_PERIPHERALS_NUM] =
+        [const { AtomicU8::new(0) }; crate::SPLIT_PERIPHERALS_NUM];
+
+    fn kind(slot: &SlotState) -> u8 {
+        match slot {
+            SlotState::NoAddr => 1,
+            SlotState::Disconnected(_) => 2,
+            SlotState::Connected(_) => 3,
+            SlotState::Candidate(_) => 4,
+            SlotState::Clearing => 5,
+        }
+    }
+
+    /// Branch: 1 connect, 2 all connected, 3 discovery scan, 4 idle.
+    pub(super) fn note(slots: &[SlotState], branch: u8, pairing_open: bool) {
+        let sleeping = crate::state::current_sleep_state();
+        let mut code = (branch as u32) | ((pairing_open as u32) << 4) | ((sleeping as u32) << 5);
+        for (id, slot) in slots.iter().enumerate() {
+            let k = kind(slot);
+            SLOT_KIND[id].store(k, Ordering::Release);
+            code |= (k as u32) << (8 + 4 * id);
+        }
+        if LAST.swap(code, Ordering::AcqRel) != code {
+            let k0 = slots.first().map_or(0, kind);
+            let k1 = slots.get(1).map_or(0, kind);
+            info!(
+                "DIAG branch={} pairing={} sleeping={} slot0={} slot1={}",
+                branch, pairing_open, sleeping, k0, k1
+            );
+        }
+    }
+
+    pub(crate) fn scan_begin() {
+        ADV_TOTAL.store(0, Ordering::Relaxed);
+        ADV_RMK.store(0, Ordering::Relaxed);
+        RMK_LOGGED.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn scan_end() {
+        info!(
+            "DIAG discovery scan ended: reports={} rmk_tagged={}",
+            ADV_TOTAL.load(Ordering::Relaxed),
+            ADV_RMK.load(Ordering::Relaxed)
+        );
+    }
+
+    pub(crate) fn adv_report(addr: [u8; 6], data: &[u8]) {
+        ADV_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let mut rest = data;
+        while let Some((&len, tail)) = rest.split_first() {
+            let Some((structure, tail)) = tail.split_at_checked(len as usize) else {
+                return;
+            };
+            rest = tail;
+            // Manufacturer data with the RMK company id 0x5253.
+            if let [0xFF, 0x53, 0x52, payload @ ..] = structure {
+                ADV_RMK.fetch_add(1, Ordering::Relaxed);
+                if !RMK_LOGGED.swap(true, Ordering::AcqRel) {
+                    info!("DIAG rmk adv addr={:?} payload={:?}", addr, payload);
+                }
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "corex_usb_pairing")]
+async fn clear_selected_peers(slots: &mut [SlotState], mask: u8) -> bool {
+    for (id, slot) in slots.iter_mut().enumerate() {
+        if mask & (1 << id) == 0 {
+            continue;
+        }
+        if !matches!(
+            with_timeout(
+                Duration::from_secs(5),
+                store(StorageItem::PeerAddress(PeerAddress::new(id as u8, false, [0; 6])))
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            error!("Cannot clear split peer {}", id);
+            return false;
+        }
+        info!("DIAG cleared split peer {}", id);
+        if slot.clear_peer() {
+            request_link_reset(id);
+        }
+    }
+    true
+}
+
 // When no peripheral address is saved, the central should first scan for peripheral.
 // This handler is used to handle the scan result.
 pub(crate) struct ScanHandler;
@@ -469,6 +685,8 @@ pub(crate) struct ScanHandler;
 impl EventHandler for ScanHandler {
     fn on_adv_reports(&self, mut it: LeAdvReportsIter<'_>) {
         while let Some(Ok(report)) = it.next() {
+            #[cfg(feature = "corex_usb_pairing")]
+            diag::adv_report(report.addr.into_inner(), report.data);
             let Some(Adv::SplitPeripheral { id }) = Adv::decode(report.data) else {
                 continue;
             };
@@ -512,27 +730,41 @@ pub(crate) async fn run_peripheral_session<
             matrix_config.rows.into(),
             matrix_config.cols.into(),
         ));
-        if let Either3::First(Err(e)) = select3(
+        #[cfg(feature = "corex_dongle_central")]
+        follow::DROP_LINK[id].reset();
+        let session = select3(
             run_central_manager_task(id, stack, &conn, matrix_config, &pressed_keys),
             reset_disconnect_deadline(id),
-            super::pairing_setup_deadline(registration_deadline),
-        )
-        .await
+            central_pairing_setup_deadline(id, registration_deadline),
+        );
+        #[cfg(feature = "corex_dongle_central")]
+        let session = async {
+            match select(session, follow::DROP_LINK[id].wait()).await {
+                Either::First(result) => result,
+                Either::Second(()) => {
+                    info!("Split peer {} released (saved central kept)", id);
+                    Either3::Second(())
+                }
+            }
+        };
+        if let Either3::First(Err(e)) = session.await
         {
             #[cfg(feature = "defmt")]
             let e = defmt::Debug2Format(&e);
             error!("BLE central error: {:?}", e);
         }
-        if !SESSION_READY[id].load(Ordering::Acquire)
-            && super::pairing_window_open()
-            && !link_reset_requested(id)
-        {
+        let ready = SESSION_READY[id].load(Ordering::Acquire);
+        if !ready && super::pairing_window_open() && !link_reset_requested(id) {
+            #[cfg(feature = "corex_usb_pairing")]
+            warn!("Split candidate {} disconnected before readiness; retrying within pairing window", id);
+            #[cfg(not(feature = "corex_usb_pairing"))]
             super::finish_pairing(super::PairingState::Failed);
         }
-        if !super::registration_succeeded(
-            registration_deadline,
-            SESSION_READY[id].load(Ordering::Acquire),
-        ) {
+        #[cfg(feature = "corex_usb_pairing")]
+        let registered = registration_deadline.is_none() || ready;
+        #[cfg(not(feature = "corex_usb_pairing"))]
+        let registered = super::registration_succeeded(registration_deadline, ready);
+        if !registered {
             // A candidate that never acknowledged input readiness is not a saved
             // pair. Do not let the next reconnect bypass the registration gate.
             SESSION_REGISTRATION_FAILED[id].store(true, Ordering::Release);
@@ -760,6 +992,20 @@ async fn run_central_manager_task<
     matrix_config: PeripheralMatrixConfig,
     pressed_keys: &RefCell<MatrixState>,
 ) -> Result<(), BleHostError<C::Error>> {
+    #[cfg(feature = "corex_usb_pairing")]
+    {
+        let identity = conn.peer_identity();
+        let bonded = stack.with_bond_information(|bonds| {
+            bonds.iter().any(|bond| bond.identity.match_identity(&identity))
+        });
+        if bonded {
+            if stack.remove_bond_information(identity).is_ok() {
+                warn!("DIAG split peer {} matched a host BLE bond; removed it from the stack (split links are unencrypted)", id);
+            } else {
+                error!("DIAG split peer {} matched a host BLE bond that could not be removed", id);
+            }
+        }
+    }
     let client = GattClient::<C, P, 10>::new(stack, conn).await?;
 
     // Split link uses 2M PHY always.
